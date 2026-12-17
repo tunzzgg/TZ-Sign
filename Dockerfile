@@ -24,7 +24,7 @@ RUN chmod 0755 /usr/local/bin/zsign \
 RUN cat > /usr/local/etc/php/conf.d/tz-sign.ini <<'INI'
 file_uploads=On
 upload_max_filesize=90M
-post_max_size=95M
+post_max_size=110M
 max_execution_time=900
 max_input_time=900
 memory_limit=128M
@@ -33,8 +33,10 @@ log_errors=On
 expose_php=Off
 INI
 
-RUN cat > /etc/apache2/sites-available/000-default.conf <<'APACHE'
+RUN a2enmod headers && cat > /etc/apache2/sites-available/000-default.conf <<'APACHE'
 <VirtualHost *:10000>
+    SetEnvIf Authorization "(.+)" HTTP_AUTHORIZATION=$1
+    Header always set Cache-Control "no-store"
     DocumentRoot /var/www/html/public
     <Directory /var/www/html/public>
         Options -Indexes
@@ -102,9 +104,9 @@ form.addEventListener('submit',async e=>{
   const r=await fetch('./api/sign.php',{method:'POST',headers:{'Authorization':'Bearer '+document.getElementById('token').value},body:data});
   if(!r.ok)throw new Error((await r.text())||('HTTP '+r.status));
   const blob=await r.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');
-  a.href=url;a.download='TZ-Signed.ipa';document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(url);
-  statusBox.textContent='Đã ký xong. Kiểm tra thư mục Tải về trong ứng dụng Tệp.';
- }catch(err){statusBox.textContent='Lỗi: '+err.message}
+  a.href=url;a.download='TZ-Signed.ipa';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
+  statusBox.textContent='Đã ký xong. Safari đang tải TZ-Signed.ipa. Kiểm tra mục Tải về trong ứng dụng Tệp.';
+ }catch(err){statusBox.textContent='Không thể hoàn tất yêu cầu: '+(err&&err.message?err.message:'Lỗi mạng hoặc máy chủ không phản hồi')+'\nHãy mở lại trang sau 1 phút nếu Render vừa khởi động.'}
  finally{btn.disabled=false}
 });
 </script></body></html>
@@ -114,34 +116,53 @@ RUN cat > /var/www/html/public/api/sign.php <<'PHP'
 <?php
 declare(strict_types=1);
 header('Cache-Control: no-store');
-function respond(int $code,string $message): void {
+header('X-Content-Type-Options: nosniff');
+function respond(int $code, string $message): void {
     http_response_code($code);
     header('Content-Type: text/plain; charset=utf-8');
     echo $message;
 }
+function auth_header(): string {
+    $value = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
+    if ($value === '' && function_exists('getallheaders')) {
+        $headers = getallheaders();
+        foreach ($headers as $key => $val) {
+            if (strtolower((string)$key) === 'authorization') { $value = (string)$val; break; }
+        }
+    }
+    return trim((string)$value);
+}
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     header('Content-Type: application/json; charset=utf-8');
-    echo json_encode(['ok'=>true,'service'=>'TZ Sign','engine'=>'ZSign']);
+    $bin = is_executable('/usr/local/bin/zsign');
+    echo json_encode(['ok'=>$bin, 'service'=>'TZ Sign', 'engine'=>'ZSign', 'auth'=>'Bearer token required', 'zsign_binary'=>$bin], JSON_UNESCAPED_UNICODE);
     exit;
 }
-$secret=getenv('TZ_SIGN_TOKEN') ?: '';
-$given=preg_replace('/^Bearer\\s+/i','',$_SERVER['HTTP_AUTHORIZATION'] ?? '');
-if ($secret==='' || !hash_equals($secret,$given)) { respond(401,'Mã truy cập sai hoặc máy chủ chưa cấu hình TZ_SIGN_TOKEN.'); exit; }
-if (!function_exists('proc_open')) { respond(500,'PHP proc_open chưa được bật.'); exit; }
-foreach(['ipa','p12','profile'] as $field) {
-    if (!isset($_FILES[$field]) || $_FILES[$field]['error']!==UPLOAD_ERR_OK) { respond(400,'Thiếu tệp hoặc lỗi tải lên: '.$field); exit; }
+$secret = getenv('TZ_SIGN_TOKEN') ?: '';
+$given = preg_replace('/^Bearer\s+/i', '', auth_header());
+if ($secret === '') { respond(503, 'Máy chủ chưa cấu hình biến TZ_SIGN_TOKEN trong Render.'); exit; }
+if (!hash_equals($secret, (string)$given)) { respond(401, 'Mã truy cập không đúng. Hãy kiểm tra TZ_SIGN_TOKEN trong Render.'); exit; }
+if (!function_exists('proc_open')) { respond(500, 'PHP proc_open đang bị tắt trên máy chủ.'); exit; }
+foreach (['ipa','p12','profile'] as $field) {
+    if (!isset($_FILES[$field])) { respond(400, 'Thiếu tệp bắt buộc: '.$field); exit; }
+    if ($_FILES[$field]['error'] !== UPLOAD_ERR_OK) {
+        $err = (int)$_FILES[$field]['error'];
+        $map = [1=>'Tệp vượt upload_max_filesize của PHP.',2=>'Tệp vượt giới hạn tải lên.',3=>'Tệp chỉ được tải lên một phần.',4=>'Chưa chọn tệp.',6=>'Máy chủ thiếu thư mục tạm.',7=>'Máy chủ không ghi được tệp tạm.',8=>'Một tiện ích PHP đã dừng tải lên.'];
+        respond(400, ($map[$err] ?? 'Lỗi tải lên không xác định.').' Trường: '.$field); exit;
+    }
 }
-$ipa=$_FILES['ipa'];$p12=$_FILES['p12'];$profile=$_FILES['profile'];
-if ($ipa['size']>90*1024*1024) { respond(413,'IPA vượt giới hạn 90 MB.'); exit; }
-if ($p12['size']>10*1024*1024 || $profile['size']>10*1024*1024) { respond(413,'Chứng chỉ hoặc profile quá lớn.'); exit; }
-$ext=strtolower(pathinfo($p12['name'],PATHINFO_EXTENSION));
-if (!in_array($ext,['p12','pfx'],true)) { respond(400,'Chứng chỉ phải là .p12 hoặc .pfx.'); exit; }
+$ipa=$_FILES['ipa']; $p12=$_FILES['p12']; $profile=$_FILES['profile'];
+if ((int)$ipa['size'] > 90*1024*1024) { respond(413,'IPA vượt giới hạn 90 MB của TZ Sign.'); exit; }
+if ((int)$p12['size'] > 10*1024*1024 || (int)$profile['size'] > 10*1024*1024) { respond(413,'Chứng chỉ hoặc provisioning profile vượt giới hạn 10 MB.'); exit; }
+$ext=strtolower(pathinfo((string)$p12['name'], PATHINFO_EXTENSION));
+if (!in_array($ext,['p12','pfx'],true)) { respond(400,'Chứng chỉ phải có định dạng .p12 hoặc .pfx.'); exit; }
 $password=(string)($_POST['password'] ?? '');
-if ($password==='' || strlen($password)>512) { respond(400,'Mật khẩu chứng chỉ không hợp lệ.'); exit; }
+if ($password==='' || strlen($password)>512) { respond(400,'Mật khẩu chứng chỉ đang trống hoặc quá dài.'); exit; }
 $bundle=trim((string)($_POST['bundle_id'] ?? ''));
-if ($bundle!=='' && !preg_match('/^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$/',$bundle)) { respond(400,'Bundle ID không đúng định dạng.'); exit; }
+if ($bundle!=='' && !preg_match('/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/',$bundle)) { respond(400,'Bundle ID không đúng định dạng.'); exit; }
+if (!is_executable('/usr/local/bin/zsign')) { respond(500,'Không tìm thấy ZSign executable trong máy chủ.'); exit; }
 $job=sys_get_temp_dir().'/tz-sign-'.bin2hex(random_bytes(12));
-if (!mkdir($job,0700,true)) { respond(500,'Không tạo được thư mục tạm.'); exit; }
+if (!mkdir($job,0700,true)) { respond(500,'Không tạo được thư mục xử lý tạm trên máy chủ.'); exit; }
 $cleanup=function() use($job) {
     if (!is_dir($job)) return;
     $it=new RecursiveIteratorIterator(new RecursiveDirectoryIterator($job,FilesystemIterator::SKIP_DOTS),RecursiveIteratorIterator::CHILD_FIRST);
@@ -149,32 +170,42 @@ $cleanup=function() use($job) {
     @rmdir($job);
 };
 try {
-    if (!move_uploaded_file($ipa['tmp_name'],$job.'/input.ipa') ||
-        !move_uploaded_file($p12['tmp_name'],$job.'/certificate.'.$ext) ||
-        !move_uploaded_file($profile['tmp_name'],$job.'/profile.mobileprovision')) {
-        throw new RuntimeException('Không lưu được tệp tải lên.');
-    }
+    if (!move_uploaded_file($ipa['tmp_name'],$job.'/input.ipa')) throw new RuntimeException('Không lưu được IPA tải lên.');
+    if (!move_uploaded_file($p12['tmp_name'],$job.'/certificate.'.$ext)) throw new RuntimeException('Không lưu được chứng chỉ tải lên.');
+    if (!move_uploaded_file($profile['tmp_name'],$job.'/profile.mobileprovision')) throw new RuntimeException('Không lưu được provisioning profile.');
     $cmd=['/usr/local/bin/zsign','-f','-k',$job.'/certificate.'.$ext,'-p',$password,
           '-m',$job.'/profile.mobileprovision','-o',$job.'/signed.ipa','-z','6'];
-    if ($bundle!=='') { $cmd[]='-b';$cmd[]=$bundle; }
+    if ($bundle!=='') { $cmd[]='-b'; $cmd[]=$bundle; }
     $cmd[]=$job.'/input.ipa';
-    $spec=[0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']];
+    // Write process output to files to avoid pipe-buffer deadlocks on large IPA jobs.
+    $spec=[0=>['file','/dev/null','r'],1=>['file',$job.'/stdout.log','a'],2=>['file',$job.'/stderr.log','a']];
     $proc=proc_open($cmd,$spec,$pipes,$job);
-    if (!is_resource($proc)) throw new RuntimeException('Không khởi chạy được ZSign.');
-    fclose($pipes[0]);
-    $stdout=stream_get_contents($pipes[1]);$stderr=stream_get_contents($pipes[2]);
-    fclose($pipes[1]);fclose($pipes[2]);$exit=proc_close($proc);
+    if (!is_resource($proc)) throw new RuntimeException('Máy chủ không khởi chạy được tiến trình ZSign.');
+    $started=time(); $timedOut=false; $processExit=-1;
+    do {
+        $state=proc_get_status($proc);
+        if (!$state['running']) { $processExit=(int)$state['exitcode']; break; }
+        if (time()-$started > 780) { $timedOut=true; proc_terminate($proc,9); break; }
+        usleep(250000);
+    } while (true);
+    $exit=proc_close($proc);
+    $stdout=@file_get_contents($job.'/stdout.log') ?: '';
+    $stderr=@file_get_contents($job.'/stderr.log') ?: '';
+    if ($timedOut) throw new RuntimeException('ZSign chạy quá thời gian cho phép. Hãy thử IPA nhỏ hơn hoặc gói dịch vụ có tài nguyên cao hơn.');
     $out=$job.'/signed.ipa';
-    if ($exit!==0 || !is_file($out) || filesize($out)===0) {
-        error_log('TZ Sign ZSign error: '.substr((string)$stderr.' '.(string)$stdout,0,3000));
-        throw new RuntimeException('ZSign không ký được IPA. Hãy kiểm tra P12, mật khẩu, profile và Bundle ID.');
+    if (!is_file($out) || filesize($out)===0 || ($processExit!==0 && $exit!==0 && $exit!==-1)) {
+        $detail=trim($stderr."\n".$stdout);
+        $detail=preg_replace('/'.preg_quote($password,'/').'/','[đã ẩn]',$detail);
+        $detail=substr($detail,0,1800);
+        error_log('TZ Sign ZSign failed; exit='.$exit.'; detail='.str_replace(["\r","\n"],' | ',$detail));
+        throw new RuntimeException('ZSign không tạo được IPA đã ký.'.($detail!=='' ? "\nChi tiết ZSign: \n".$detail : ' Kiểm tra chứng chỉ P12, mật khẩu, profile và Bundle ID.'));
     }
     header('Content-Type: application/octet-stream');
     header('Content-Disposition: attachment; filename="TZ-Signed.ipa"');
     header('Content-Length: '.filesize($out));
     readfile($out);
 } catch (Throwable $e) {
-    error_log('TZ Sign: '.$e->getMessage());
+    error_log('TZ Sign error: '.$e->getMessage());
     respond(422,$e->getMessage());
 } finally {
     $cleanup();
